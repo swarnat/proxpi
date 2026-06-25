@@ -92,6 +92,9 @@ def _wants_json(version: str = "v1") -> bool:
             if wants_json:
                 return True
 
+    if not flask.request.accept_mimetypes:
+        return False  # kein Accept-Header → HTML
+
     json_key = f"application/vnd.pypi.simple.{version}+json"
     html_keys = {
         "text/html",
