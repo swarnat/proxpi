@@ -507,9 +507,11 @@ class _IndexCache:
         self._index_url_masked = _mask_password(index_url)
         self._stats = _CacheStats(name=f"Index {self._index_url_masked!r}")
         username, password = _parse_basic_auth(index_url)
+        
         if username:
             # password either supplied or empty str
             self._auth = (username, password)
+            self.session.auth = (username, password)
         else:
             self._auth = None
 
@@ -518,10 +520,8 @@ class _IndexCache:
 
     def get(self, url, **kwargs):
         """Wrapper for self.session.get to configure auth if provided."""
-        if self._auth:
-            response = self.session.get(url, auth=self._auth, **kwargs)
-        else:
-            response = self.session.get(url, **kwargs)
+        response = self.session.get(url, **kwargs)
+
         return response
 
     def _list_packages(self):
@@ -532,7 +532,7 @@ class _IndexCache:
         self._stats.add_miss(key="<index>")
 
         logger.info(f"Listing packages in index '{self._index_url_masked}'")
-        response = self.session.get(self.index_url, headers=self._headers, stream=True)
+        response = self.get(self.index_url, headers=self._headers, stream=True)
         response.raise_for_status()
         self._index_t = _now()
 
@@ -597,7 +597,7 @@ class _IndexCache:
         if self._index_t is None or _now() > self._index_t + self.ttl:
             url = urllib.parse.urljoin(self.index_url, package_name)
             logger.debug(f"Refreshing '{package_name}'")
-            response = self.session.get(url, headers=self._headers, stream=True)
+            response = self.get(url, headers=self._headers, stream=True)
         if not response or not response.ok:
             logger.debug(f"List-files response: {response}")
             package_name_normalised = _name_normalise_re.sub("-", package_name).lower()
@@ -605,7 +605,7 @@ class _IndexCache:
                 raise NotFound(package_name)
             package_url = self._index[package_name]
             url = urllib.parse.urljoin(self.index_url, package_url)
-            response = self.session.get(url, headers=self._headers, stream=True)
+            response = self.get(url, headers=self._headers, stream=True)
             response.raise_for_status()
 
         package = Package(package_name, files={}, refreshed=_now())
@@ -764,13 +764,15 @@ class _FileCache:
     _evict_lock: threading.Lock
     _stats: _CacheStats
     _download_filename_suffix = ".proxpi-partial"
+    _index_caches: t.List[_IndexCache]
 
     def __init__(
         self,
         max_size: int,
-        cache_dir: str = None,
+        cache_dir: t.Optional[str] = None,
         download_timeout: float = 0.9,
-        session: requests.Session = None,
+        session: t.Optional[requests.Session] = None,
+        index_caches: t.Optional[t.List[_IndexCache]] = None,
     ):
         """Initialise file-cache.
 
@@ -780,6 +782,7 @@ class _FileCache:
             download_timeout: file download timeout (seconds), falling back to
                 redirect
             session: index request session
+            index_caches: list of index caches to determine per-index auth
         """
 
         self.max_size = max_size
@@ -790,6 +793,7 @@ class _FileCache:
         self._files = {}
         self._evict_lock = threading.Lock()
         self._stats = _CacheStats(name="Files")
+        self._index_caches = index_caches or []
 
         self._populate_files_from_existing_cache_dir()
 
@@ -826,6 +830,40 @@ class _FileCache:
         parent = _hostname_normalise_pattern.sub("-", urlsplit.hostname)
         return posixpath.join(parent, *_split_path(urlsplit.path, posixpath.split))
 
+    def _get_auth_for_url(self, url: str) -> t.Union[t.Tuple[str, str], None]:
+        """Get the authentication tuple for a URL based on which index it belongs to.
+
+        Args:
+            url: file URL to get auth for
+
+        Returns:
+            Authentication tuple (username, password) if found, None otherwise
+        """
+        url_parts = urllib.parse.urlsplit(url)
+
+        # Find which index cache the URL belongs to by checking URL components.
+        for index_cache in self._index_caches:
+            index_url = index_cache.index_url
+            index_parts = urllib.parse.urlsplit(index_url)
+            same_origin = (
+                url_parts.scheme,
+                url_parts.hostname,
+                url_parts.port,
+            ) == (
+                index_parts.scheme,
+                index_parts.hostname,
+                index_parts.port,
+            )
+            if not same_origin:
+                continue
+
+            base_path = index_parts.path.rstrip("/") + "/"
+            if url_parts.path.startswith(base_path):
+                return index_cache._auth
+
+        # If no match found, return None (no auth)
+        return None
+
     def _download_file(self, url: str, path: str):
         """Download a file.
 
@@ -835,13 +873,26 @@ class _FileCache:
         """
 
         url_masked = _mask_password(url)
+
         logger.debug(f"Downloading '{url_masked}' to '{path}'")
-        response = self.session.get(url, stream=True)
+
+        # Determine the correct auth based on which index URL the file URL belongs to
+        auth = self._get_auth_for_url(url)
+        
+        response = self.session.get(url, stream=True, auth=auth)
+
         if response.status_code // 100 >= 4:
-            logger.error(
-                f"Failed to download '{url_masked}': "
-                f"status={response.status_code}, body={response.text}"
-            )
+            if auth:
+                logger.error(
+                    f"Failed to download '{url_masked}' (WITH auth details {auth[0]}): "
+                    f"status={response.status_code}, body={response.text}"
+                )
+            else:
+                logger.error(
+                    f"Failed to download '{url_masked}' (no auth details): "
+                    f"status={response.status_code}, body={response.text}"
+                )
+
             return
         parent, _ = os.path.split(path)
         os.makedirs(parent, exist_ok=True)
@@ -882,6 +933,12 @@ class _FileCache:
         if url in self._files:
             file = self._files[url]
             assert isinstance(file, _CachedFile)
+            if not os.path.isfile(file.path):
+                # Removed from disk (eg evicted by another worker): re-download
+                logger.warning(f"Cached file missing, re-downloading: {file.path}")
+                self._files.pop(url, None)
+                self._stats.add_miss(key=url)
+                return None
             file.n_hits += 1
             self._stats.add_hit(key=url)
             return file.path
@@ -899,7 +956,7 @@ class _FileCache:
 
     def _evict_lfu(self, url: str):
         """Evict least-frequently-used files until under max cache size."""
-        response = self.session.head(url)
+        response = self.session.head(url, auth=self._get_auth_for_url(url))
         file_size = int(response.headers.get("Content-Length", 0)) if response.ok else 0
         cache_keys = [u for u, f in self._files.items() if isinstance(f, _CachedFile)]
         cache_keys.sort(key=lambda k: self._files[k].size)
@@ -908,7 +965,10 @@ class _FileCache:
         while existing_size + file_size > self.max_size and existing_size > 0:
             existing_url = cache_keys.pop(0)
             file = self._files.pop(existing_url)
-            os.unlink(file.path)
+            try:
+                os.unlink(file.path)
+            except FileNotFoundError:
+                pass  # already removed (eg by another worker)
             existing_size -= file.size
 
     def get(self, url: str) -> str:
@@ -969,9 +1029,7 @@ class Cache:
             session.default_timeout = (3.1, READ_TIMEOUT)
 
         root_cache = cls._index_cache_cls(INDEX_URL, INDEX_TTL, session)
-        file_cache = cls._file_cache_cls(
-            CACHE_SIZE, CACHE_DIR, DOWNLOAD_TIMEOUT, session
-        )
+
         if len(EXTRA_INDEX_URLS) != len(EXTRA_INDEX_TTLS):
             raise RuntimeError(
                 f"Number of extra index URLs doesn't equal number of extra index "
@@ -981,6 +1039,12 @@ class Cache:
             cls._index_cache_cls(url, ttl, session)
             for url, ttl in zip(EXTRA_INDEX_URLS, EXTRA_INDEX_TTLS)
         ]
+        
+        # Collect all index caches for per-index authentication in file cache
+        all_index_caches = [root_cache] + extra_caches
+        file_cache = cls._file_cache_cls(
+            CACHE_SIZE, CACHE_DIR, DOWNLOAD_TIMEOUT, session, all_index_caches
+        )
         return cls(root_cache, file_cache, extra_caches=extra_caches)
 
     def list_packages(self) -> t.List[str]:

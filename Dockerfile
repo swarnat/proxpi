@@ -1,15 +1,3 @@
-FROM python:3.14-alpine AS build
-
-RUN \
-    --mount=type=cache,target=/root/.cache/pip \
-    --mount=source=.,target=/root/src/proxpi,rw \
-    uname -a && cat /etc/issue && apk --version && python --version && pip --version \
- && apk --no-cache add git \
- && git -C /root/src/proxpi restore .dockerignore \
- && pip install build \
- && python -m build --outdir /srv/proxpi/dist /root/src/proxpi \
- && ls /srv/proxpi/dist
-
 FROM python:3.14-alpine
 
 RUN \
@@ -19,14 +7,11 @@ RUN \
  && pip install --no-deps --requirement /mnt/src/app.requirements.txt \
  && pip list
 
-RUN \
-    --mount=from=build,source=/srv/proxpi/dist,target=/srv/proxpi/dist \
-    uname -a && cat /etc/issue && python --version && pip --version \
- && pip install --no-cache-dir --no-index \
-        --find-links /srv/proxpi/dist \
-        proxpi gunicorn \
-    \
- && pip show proxpi gunicorn
+RUN mkdir -p /srv/proxpi
+
+COPY src/proxpi /srv/proxpi/src/proxpi
+
+ENV PYTHONPATH=/srv/proxpi/src
 
 ENTRYPOINT [ \
     "gunicorn", \

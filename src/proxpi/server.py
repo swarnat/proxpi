@@ -209,15 +209,23 @@ def list_files(package_name: str):
 @app.route("/index/<package_name>/<file_name>")
 def get_file(package_name: str, file_name: str):
     """Download a file."""
-    try:
-        path = cache.get_file(package_name, file_name)
-    except _cache.NotFound:
-        flask.abort(404)
-        raise
-    scheme = urllib.parse.urlparse(path).scheme
-    if scheme and scheme != "file":
-        return flask.redirect(path)
-    response = flask.send_file(path, mimetype=_file_mime_type)
+    for attempt in range(2):
+        try:
+            path = cache.get_file(package_name, file_name)
+        except _cache.NotFound:
+            flask.abort(404)
+            raise
+        scheme = urllib.parse.urlparse(path).scheme
+        if scheme and scheme != "file":
+            return flask.redirect(path)
+        try:
+            response = flask.send_file(path, mimetype=_file_mime_type)
+        except FileNotFoundError:
+            # Removed from disk after lookup: cache re-downloads on next lookup
+            if attempt:
+                raise
+            continue
+        break
     if (
         response.content_encoding == "gzip"
         and response.content_type == "application/x-tar"
